@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>青禾协作 · 任务变更核对</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#123e35" />
+    <meta name="description" content="从聊天消息提取任务变更，逐条核对出处，确认后再导出完整任务清单。" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <link rel="icon" href="./logo.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <dialog id="modal"></dialog>
+    <div id="toast" role="status" hidden></div>
+    <noscript>请启用 JavaScript 以核对任务。</noscript>
+    <script type="module" src="./app.mjs"></script>
+  </body>
+</html>
