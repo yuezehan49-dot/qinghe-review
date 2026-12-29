@@ -12,6 +12,10 @@ const port = Number(env.PORT || (preview ? 4180 : 4177))
 const types = {
   '/hills.svg': 'image/svg+xml',
   '/extract.mjs': 'text/javascript',
+  '/risk.mjs': 'text/javascript',
+  '/values.mjs': 'text/javascript',
+  '/draft.mjs': 'text/javascript',
+  '/retractions.mjs': 'text/javascript',
   '/demo.mjs': 'text/javascript',
   '/': 'text/html',
   '/style.css': 'text/css',
