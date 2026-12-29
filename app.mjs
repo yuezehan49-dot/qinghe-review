@@ -10,6 +10,7 @@ import {
   begin,
   supplement,
   decide,
+  undoDecision,
   restore,
   summary,
   current,
@@ -19,15 +20,19 @@ const $ = (s) => document.querySelector(s),
   root = $('#root'),
   modal = $('#modal')
 import { example, sampleMessages, samples } from './demo.mjs'
-import { extract } from './extract.mjs'
+import { extract, relatedChats, matchesReview } from './extract.mjs'
+import { draftStore } from './draft.mjs'
+import { normalized } from './values.mjs'
+import { reviewRisks } from './risk.mjs'
 const online = !document.querySelector('meta[name="local-app"]')
 let sample = false,
   engine = 'browser'
 const icons = {
-  folder: 'M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2',
+  alert: 'M10.3 4.3a2 2 0 0 1 3.4 0l8 14A1.8 1.8 0 0 1 20 21H4a1.8 1.8 0 0 1-1.7-2.7zM12 9v5m0 3v.2',
+  search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0zM16 16l5 5',
   layers: 'M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4',
   more: 'M5 12h.5m6 0h.5m6 0h.5',
-  cloud: 'M6 18a5 5 0 0 1-1-9 7 7 0 0 1 13 0 4.5 4.5 0 0 1 0 9M8 14l3 3 5-6',
   checklist: 'M8 5H5v16h14V5h-3M9 3h6v4H9zM8 13l3 3 5-5',
   user: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM4 21a8 7 0 0 1 16 0',
   date: 'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M8 3v4m8-4v4M3 10h18M8 15h3',
@@ -47,7 +52,6 @@ const icons = {
   no: 'M6 6l12 12M18 6 6 18',
   edit: 'M4 20l5-1L21 7l-4-4L5 15zM14 6l4 4',
   plus: 'M5 12h14M12 5v14',
-  history: 'M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2',
   reset: 'M3 6h18M5 6l1 15h12l1-15M9 6V3h6v3M10 10v7m4-7v7',
   help: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0zM9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3h.01',
   lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3',
@@ -63,6 +67,7 @@ const btn = (act, label, k = '', cls = '', extra = '') =>
   `<button type="button" data-act="${act}" class="${cls}" ${extra}>${k ? icon(k) : ''}${label}</button>`
 const badge = (text, c = '') => `<span class="badge ${c}">${e(text)}</span>`
 const key = 'qinghe-review:2:' + location.pathname
+const maxProjectSize = 64 * 1024 * 1024
 let p = null,
   chats = [],
   taskName = '',
@@ -75,14 +80,32 @@ let p = null,
   notice = '',
   warning = '',
   selected = 0,
+  expanded = false,
+  query = '',
+  lastDecision = null,
   bi = 0,
   timer,
   abort,
   choice = 'all',
-  storageError = false
+  storageError = false,
+  outdated = false,
+  draft
 const save = () => {
   try {
-    localStorage.setItem(key, JSON.stringify({ p, chats, taskName, chatName, view, version, sample, engine }))
+    if (!draft) throw new Error('存储不可用')
+    outdated = !draft.save({
+      p,
+      chats,
+      taskName,
+      chatName,
+      view,
+      version,
+      sample,
+      engine,
+      choice,
+      selected,
+      bi,
+    })
     storageError = false
   } catch {
     storageError = true
@@ -90,7 +113,8 @@ const save = () => {
 }
 function load() {
   try {
-    const d = JSON.parse(localStorage.getItem(key))
+    draft = draftStore(localStorage, key)
+    const d = draft.load()
     if (!d) {
       sample = true
       p = example()
@@ -105,23 +129,40 @@ function load() {
     chatName = d.chatName
     version = ['v1', 'v2', 'v3', 'v4'].includes(d.version) ? d.version : 'v3'
     view = d.view
-    bi = (p?.batches.length || 1) - 1
-    selected = Math.max(0, current(p || projectPlaceholder)?.items.findIndex((x) => !x.decision) ?? 0)
+    if (p?.batches.length) {
+      bi = Number.isInteger(d.bi) && p.batches[d.bi] ? d.bi : p.batches.length - 1
+      const b = p.batches[bi],
+        list = entries(b)
+      choice = filters.includes(d.choice) ? d.choice : 'all'
+      const indices = visibleIndices(list)
+      selected = indices.includes(d.selected)
+        ? d.selected
+        : (indices.find((i) => openItem(list[i])) ?? indices[0] ?? list.length)
+    }
   } catch {
     warning = '本地草稿无法读取，请重新导入项目文件。'
     p = null
     view = 'upload'
   }
 }
-const projectPlaceholder = { batches: [] }
-function toast(msg) {
+function toast(msg, undoable = false) {
   clearTimeout(timer)
-  $('#toast').innerText = msg
-  $('#toast').hidden = false
-  timer = setTimeout(() => ($('#toast').hidden = true), 3300)
+  const box = $('#toast')
+  box.innerHTML = '<span>' + e(msg) + '</span>' + (undoable ? btn('undo', '撤销') : '')
+  box.hidden = false
+  timer = setTimeout(
+    () => {
+      box.hidden = true
+    },
+    undoable ? 7000 : 3000,
+  )
+}
+function invalidateUndo() {
+  lastDecision = null
+  if ($('#toast [data-act="undo"]')) $('#toast').hidden = true
 }
 function show(title, body, footer = '') {
-  modal.innerHTML = `<form method="dialog"><header><h2>${title}</h2>${btn('close', '', 'no', 'icon', 'aria-label="关闭"')}</header><article>${body}</article>${footer ? '<footer>' + footer + '</footer>' : ''}</form>`
+  modal.innerHTML = `<form method="dialog"><header><h2 id="dialog-name">${title}</h2>${btn('close', '', 'no', 'icon', 'aria-label="关闭"')}</header><article>${body}</article>${footer ? '<footer>' + footer + '</footer>' : ''}</form>`
   if (!modal.open) modal.showModal()
 }
 function ask(title, body, go, label = '继续') {
@@ -139,7 +180,7 @@ function inputCard(type, title, info, name, count) {
   const k = type === 'tasks',
     ready = k ? p : chats.length
   return `<div class="drop ${ready ? 'loaded' : ''}" data-drop="${type}">
-  <div class="symbol ${k ? '' : 'blue'}">${icon(k ? 'table' : 'chat')}${ready ? '<i>' + icon('check') + '</i>' : ''}</div>
+  <div class="symbol">${icon(k ? 'table' : 'chat')}${ready ? '<i>' + icon('check') + '</i>' : ''}</div>
   <div class="droptext"><h3>${title}</h3>${ready ? `<p title="${e(name)}">${e(name)} · ${count}${k ? ' 项' : ' 条'}</p>` : `<p>${info}</p>`}</div>
   ${btn('pick-' + type, ready ? '更换' : '选择文件', ready ? '' : 'up', 'choose', busy ? 'disabled' : '')}
   <input type="file" accept="${k ? '.csv,.json' : '.csv'}" id="${type}" hidden></div>`
@@ -147,7 +188,7 @@ function inputCard(type, title, info, name, count) {
 function upload() {
   const n = p && chats.length ? partition(p, chats) : null
   const dup = n?.repeated.length
-  return `<div class="head"><div><h1>导入数据</h1><p>对照聊天记录，逐条核实任务变化。只有确认后才会更新任务表。</p></div>${p?.batches.length ? btn('review', '返回核对', 'back') : ''}</div>
+  return `<div class="head"><div><h1>导入数据</h1><p>对照聊天记录，逐条核实任务变化。只有确认后才会更新任务表。</p></div>${p?.batches.length ? btn('review', '返回核对', 'back') : !p && !chats.length ? btn('openSample', '打开示例', 'layers') : ''}</div>
     <section class="import">
       <div class="cards">${inputCard('tasks', '任务清单', '拖入任务表 CSV 或上次导出的项目 JSON', taskName, p?.tasks.length)}${inputCard('chats', '聊天记录', '拖入本批聊天记录 CSV', chatName, chats.length)}</div>
       <footer><small>${icon('lock')}${engine === 'browser' ? '浏览器提取 · 仅在本地处理明确指令' : cfg.mode === '本地推理' ? '本机模型分析' : '分析时会把任务和新增聊天发送给 APIex'}</small>
@@ -178,110 +219,217 @@ const openItem = (x) => (x.question ? !x.answer : !x.decision)
 const label = (x) => (x.question ? (x.answer ? '已记录' : '待核实') : x.decision || '待确认')
 const typeIcon = (field) =>
   ({ 责任人: 'user', 截止日: 'date', 验收条件: 'checklist', 当前安排: 'flag' })[field] || 'help'
-const badgeIcon = (field) => `<span class="stamp ${typeIcon(field)}">${icon(typeIcon(field))}</span>`
+
 const avatar = (name, c = '') => `<span class="avatar ${c}">${e(Array.from(name || '?')[0])}</span>`
 const isSample = () => sample && p
-const mode = () => (cfg.ready && engine === 'server' ? cfg.mode : '浏览器提取')
+
 const itemName = (x) => (x.id ? taskTitle(x.id) : '待归类的消息')
-const choose = (x, i) =>
-  choice === 'all' ||
-  (choice === 'done' ? !openItem(x) : openItem(x) && (choice === 'issues') === !!x.question)
-const tool = (act, label, ic) => btn(act, '', ic, 'icon', `aria-label="${label}" title="${label}"`)
+
+const filters = ['all', 'todo', 'issues', 'done', 'risk']
+const filterNames = ['全部', '待确认', '待核实', '已处理', '风险']
+function choose(x, group = choice) {
+  if (group === 'risk') return openItem(x) && reviewRisks(p.batches[bi], x).length > 0
+  if (group === 'all') return true
+  if (group === 'done') return !openItem(x)
+  return openItem(x) && (group === 'issues') === !!x.question
+}
+function visibleIndices(list) {
+  return list.flatMap((x, i) => (choose(x) && matchesReview(p.batches[bi], x, query) ? [i] : []))
+}
+function firstOpen(b) {
+  return Math.max(0, entries(b).findIndex(openItem))
+}
+function nextOpen(b) {
+  const list = entries(b)
+  const available = visibleIndices(list).filter((i) => openItem(list[i]))
+  selected = available.find((i) => i > selected) ?? available[0] ?? list.length
+  expanded = false
+}
+const tool = (act, label, ic, disabled = false) =>
+  btn(act, '', ic, 'icon', `aria-label="${label}" title="${label}" ${disabled ? 'disabled' : ''}`)
+const projectName = () =>
+  isSample() ? '春日市集筹备' : taskName?.replace(/\.(csv|json)$/i, '') || '我的工作区'
+
+function row(b, y, i) {
+  const issue = !!y.question,
+    risk = openItem(y) && reviewRisks(b, y)[0]
+  const status = openItem(y)
+    ? issue
+      ? risk?.kind === 'conflict'
+        ? '说法冲突'
+        : risk?.title || '待核实'
+      : y.field
+    : label(y)
+  const preview =
+    risk?.kind === 'conflict'
+      ? risk.options.map((o) => o.value).join(' / ')
+      : issue
+        ? y.answer ||
+          (y.manual ? questionText(y) : b.chats.find((c) => y.refs.includes(c.编号))?.内容 || questionText(y))
+        : y.decision === '否决'
+          ? y.field + '保持原值'
+          : [y.old || '空', y.final ?? y.value].join(' → ')
+  return `<button data-act="select-${i}" class="pick ${i === selected ? 'chosen' : ''} ${openItem(y) ? (issue ? 'issue' : '') : 'handled'}" aria-pressed="${i === selected}" title="${e([y.id, itemName(y), status, preview, risk?.title].filter(Boolean).join(' · '))}">
+    ${icon(openItem(y) ? typeIcon(y.field) : 'check')}
+    <span class="info"><strong>${e(itemName(y))}</strong>
+    <span class="snippet"><span>${e(status)}</span><i></i><span>${e(preview)}</span></span></span>${risk ? `<span class="danger ${risk.kind}" role="img" aria-label="${e(risk.title)}" title="${e(risk.title)}">${icon('alert')}</span>` : ''}</button>`
+}
+function emptyDetail(list, groups) {
+  let title = '本批没有变更建议',
+    hint = '可以查看全部原文，检查有没有遗漏。',
+    action = btn('evidence', '查看原文', 'chat')
+  if (query.trim())
+    return `<div class="empty"><h2>当前筛选下没有其他结果</h2><p>试试搜索任务编号、姓名或聊天原文。</p>${btn('clearSearch', '清除搜索和筛选')}</div>`
+  if (list.length) {
+    const group = filters.indexOf(choice)
+    title =
+      group === 4
+        ? '没有待处理的风险提醒'
+        : group === 3
+          ? '还没有处理记录'
+          : group === 0
+            ? '本批核对完成'
+            : filterNames[group] + '列表已清空'
+    const next = groups[1] ? 1 : groups[2] ? 2 : 3
+    hint =
+      next === 3
+        ? '已处理全部 ' + groups[3] + ' 项，可以查看任务清单或导出结果。'
+        : '还有 ' + groups[next] + ' 项' + filterNames[next] + '。'
+    action =
+      next === 3
+        ? btn('tasks', '查看任务清单', 'table')
+        : btn('filter-' + next, '查看' + filterNames[next] + '项', 'right')
+  }
+  return `<div class="empty"><h2>${title}</h2><p>${hint}</p>${action}</div>`
+}
 function review() {
   const b = p.batches[bi],
     list = entries(b),
-    x = list[selected],
-    latest = b === current(p),
-    done = b.items.filter((i) => i.decision).length
+    latest = b === current(p)
+  const results = query.trim() ? list.filter((x) => matchesReview(b, x, query)) : list
+  const included = new Set(results)
+  const indices = list.flatMap((x, i) => (included.has(x) && choose(x) ? [i] : [])),
+    pos = indices.indexOf(selected)
+  const groups = filters.map((f) => results.filter((x) => choose(x, f)).length),
+    done = list.filter((x) => !openItem(x)).length
   const cited = new Set(list.flatMap((i) => i.refs))
   const unused = b.chats.filter((m) => !cited.has(m.编号))
-  const options = p.batches
-    .map(
-      (s, i) =>
-        `<option value="${i}" ${bi === i ? 'selected' : ''}>第 ${i + 1} 批 · ${e(s.chats[0].编号)} 至 ${e(s.chats.at(-1).编号)}</option>`,
-    )
-    .join('')
-  const groups = [
-    list.length,
-    b.items.length - done,
-    b.issues.filter(openItem).length,
-    list.filter((y) => !openItem(y)).length,
-  ]
-  return `<div class="head">
-   <div><h1>变更核对</h1><div class="sub">第 ${bi + 1} 批 <i></i> ${b.chats.length} 条消息 <i></i> ${e(b.model)}${b.ms ? ' · ' + e(b.version) + ' · ' + (b.ms / 1000).toFixed(1) + ' 秒' : ''}</div></div>
-   <div class="line">${latest ? btn('add', '补充建议', 'plus', '') : btn('review', '回到最新批次', 'right')}${p.batches.length > 1 ? `<select id="batch" aria-label="选择批次">${options}</select>` : ''}</div>
+  const batch =
+    p.batches.length > 1
+      ? `<select id="batch" aria-label="选择批次">${p.batches.map((s, i) => `<option value="${i}" ${bi === i ? 'selected' : ''}>第 ${i + 1} 批</option>`).join('')}</select>`
+      : '第 1 批'
+  const pager =
+    pos < 0
+      ? ''
+      : `<div class="pager">${tool('prev', '上一条', 'chevron', pos <= 0)}<span>${pos + 1} / ${indices.length}</span>${tool('nextItem', '下一条', 'chevron', pos < 0 || pos + 1 >= indices.length)}</div>`
+  return `<div class="head reviewhead">
+    <div class="titleblock"><div class="line"><h1 title="${e(projectName())}">${e(projectName())}</h1>${isSample() ? badge('示例项目') : ''}</div>
+    <div class="sub">${batch}<i></i>${b.chats.length} 条消息<i></i><span>${e(b.model)}${b.ms ? ' · ' + e(b.version) + ' · ' + (b.ms / 1000).toFixed(1) + ' 秒' : ''}</span></div></div>
+    <div class="reviewtools"><div class="progress"><small>已处理 <b>${done}</b> / ${list.length}</small><progress aria-label="处理进度" max="${list.length || 1}" value="${done}"></progress></div>
+    ${latest ? btn('add', '补充建议', 'plus') : btn('review', '最新批次', 'right')}</div>
   </div>
   ${b.alerts.map((s) => '<div class="banner warn">' + e(s) + '</div>').join('')}
   <div class="workspace">
-   <aside class="panel">
-    <div class="listhead">
-      <div class="counts"><h2>核对列表</h2><small>已处理 <b>${groups[3]}</b> / ${list.length}</small></div>
-      <progress aria-label="处理进度" max="${list.length || 1}" value="${groups[3]}"></progress>
-      <div class="tabs">${['全部', '待确认', '待核实', '已处理'].map((l, i) => btn('filter-' + i, l + ' <span>' + groups[i] + '</span>', '', choice === ['all', 'todo', 'issues', 'done'][i] ? 'active' : '')).join('')}</div>
-    </div>
-    <div class="queue">${
-      list
-        .map((y, i) =>
-          choose(y, i)
-            ? `<button data-act="select-${i}" class="pick ${i === selected ? 'chosen' : ''}" aria-pressed="${i === selected}">
-      ${badgeIcon(y.field)}
-      <span class="info"><span class="line"><strong>${e(y.field ? y.field + '变更' : '跟进问题')}</strong><small class="${openItem(y) ? (y.question ? 'orange' : '') : 'greenText'}">${label(y)}</small></span>
-      <span class="clip">${y.id ? '<b>' + e(y.id) + '</b> · ' : ''}${e(y.id ? taskTitle(y.id) : questionText(y))}</span></span></button>`
-            : '',
-        )
-        .join('') || '<p class="empty">暂无此类记录</p>'
-    }</div>
+   <aside aria-label="核对列表" class="${expanded ? 'expanded' : ''}">
+    <div class="search">${icon('search')}<input id="search" type="search" maxlength="120" aria-label="搜索本批核对记录" placeholder="搜索任务、人员或原文" value="${e(query)}" autocomplete="off" aria-keyshortcuts="/"/><kbd aria-hidden="true">/</kbd>
+    ${btn('filter-4', '风险 ' + groups[4], 'alert', choice === 'risk' ? 'active' : '', `aria-pressed="${choice === 'risk'}" title="仅显示需要留意的待处理项"`)}</div>
+    <div class="tabs" aria-label="筛选核对记录" role="group">${filterNames
+      .slice(0, 4)
+      .map((l, i) =>
+        btn(
+          'filter-' + i,
+          l + ' <span>' + groups[i] + '</span>',
+          '',
+          choice === filters[i] ? 'active' : '',
+          `aria-pressed="${choice === filters[i]}"`,
+        ),
+      )
+      .join('')}</div>
+    <div class="mobileline">${btn('list', (expanded ? '收起' : '核对列表') + icon('down'), '', 'plain', `aria-expanded="${expanded}" aria-controls="queue"`)}${pager}</div>
+    <div class="queue" id="queue">${indices.map((i) => row(b, list[i], i)).join('') || '<p class="empty">暂无此类记录</p>'}</div>
    </aside>
-   <article class="details panel">${x ? detail(b, x, latest) : `<div class="empty"><h2>当前列表没有建议</h2><p>查看消息原文，检查是否还有遗漏。</p>${btn('evidence', '查看原文', 'chat')}</div>`}</article>
+   <article class="details" aria-label="核对详情">${pos >= 0 ? detail(b, list[selected], latest, pager) : emptyDetail(list, groups)}</article>
   </div>
   ${unused.length ? `<details class="unused"><summary>还有 ${unused.length} 条消息未被引用，展开检查遗漏</summary>${unused.map(original).join('')}</details>` : ''}
-  <div class="under"><small>${icon('lock')} 只有确认写入的字段才会更新到任务清单</small>${btn('tasks', '查看任务清单 ' + icon('right'), '', 'plain')}</div>
-  ${taskTable()}`
+  <div class="under"><small>${icon('lock')}${storageError || outdated ? '本地草稿未保存，请及时导出' : '草稿仅保存在当前浏览器'}</small>${btn('tasks', '查看' + (latest ? '' : '最新') + '任务清单 ' + icon('right'), '', 'plain')}</div>`
 }
-function detail(b, x, latest) {
+
+function conflictSummary(risk) {
+  return `<section class="alternatives"><h3>${icon('alert')}${e(risk.title)}</h3>
+    <div>${risk.options
+      .slice(0, 4)
+      .map((o) => `<div><code>${e(o.source)}</code><strong>${e(o.value)}</strong></div>`)
+      .join('')}</div>
+    ${risk.options.length > 4 ? `<p>共 ${risk.options.length} 种说法，更多内容见原文。</p>` : ''}</section>`
+}
+function detail(b, x, latest, pager) {
   const q = !!x.question,
     active = !q && !x.decision && latest
-  const value = (s, c) => `<strong>${x.field === '责任人' ? avatar(s, c) : ''}${e(s) || '空'}</strong>`
+  const value = (s, c) =>
+    `<strong>${x.field === '责任人' && s ? avatar(s, c) : ''}<span>${e(s) || '空'}</span></strong>`
   const source = b.chats.filter((c) => x.refs.includes(c.编号))
-  return `<div class="detailCore">
-  <div class="line identifiers">${badge(x.id || '未关联', 'id')}<span>${e(x.field ? x.field + '变更' : '跟进问题')}</span>${badge(label(x), x.question && !x.answer ? 'amber' : openItem(x) ? 'ongoing' : 'mint')}</div>
-  <h2>${e(itemName(x))}</h2>
-  ${
-    q
-      ? `<div class="question">${e(questionText(x))}</div>`
-      : `<div class="diff"><div><small>原${e(x.field)}</small>${value(x.old, 'slate')}</div><em>${icon('right')}</em><div><small>${x.manual ? '人工补充' : '建议' + e(x.field)}</small>${value(x.value, 'leaf')}</div></div>
+  const risks = openItem(x) ? reviewRisks(b, x) : []
+  const held = risks.find((r) => r.kind === 'hold')
+  const linked = new Set(relatedChats(b, x).map((c) => c.编号))
+  const related = b.chats.filter(
+    (c) => !x.refs.includes(c.编号) && (linked.has(c.编号) || held?.refs.includes(c.编号)),
+  )
+  const invalid = risks.some((r) => r.kind === 'invalid')
+  const conflict = risks.find((r) => r.kind === 'conflict')
+  const canPropose =
+    latest &&
+    q &&
+    conflict &&
+    !b.items.some((y) => y.id === x.id && y.field === conflict.field && !y.decision)
+  const compare = q && conflict && x.question.includes('有多个不同说法')
+  const diff = compare
+    ? conflictSummary(conflict)
+    : q
+      ? `<div class="question">${icon('help')}<span>${e(questionText(x))}</span></div>`
+      : `<div class="diff ${Math.max(x.old.length, x.value.length) > 14 ? 'long' : ''}">
+      <div><small>原${e(x.field)}</small>${value(x.old, 'slate')}</div><em>${icon('right')}</em>
+      <div><small>${x.manual ? '人工建议' : '建议'}${e(x.field)}</small>${value(x.value, 'leaf')}</div></div>
     ${b.mode === '浏览器' && !x.manual ? '' : `<p class="why">${icon(x.manual ? 'edit' : 'ai')}<span>${e(x.reason)}</span></p>`}`
-  }
-    <div class="subhead"><h3>${icon('chat')} 消息依据</h3>${btn('evidence', '全部原文 ' + icon('chevron'), '', 'plain')}</div>
+  const action = active
+    ? `<footer>${btn('reject', '否决', 'no', 'refuse')}<div class="line">${btn('edit', '修改建议', 'edit')}${btn('yes', '确认写入', 'check', 'green', invalid ? 'disabled title="请先更正日期"' : '')}</div></footer>`
+    : q
+      ? `<footer class="follow${x.answer ? ' recorded' : ''}"><p>${e(x.answer && x.answer === questionText(x) ? '已补充核对意见。' : x.answer || '跟进记录不会修改任务表。')}</p><div class="line">${btn('answer', x.answer ? '更新记录' : '记录处理', 'edit', canPropose ? '' : 'green')}${canPropose ? btn('propose', '核实后提议', 'plus', 'green') : ''}</div></footer>`
+      : `<footer class="saved"><div><strong>${x.decision === '否决' ? '保留原值' : '本次保存'} · ${e(x.final) || '空'}</strong><p>${e(x.note)}</p></div>${lastDecision === x ? btn('undo', '撤销', 'back') : ''}</footer>`
+  return `<div class="detailCore">
+    <div class="identifiers"><code>${e(x.id || '未关联')}</code><i></i>${e(q ? '跟进问题' : x.field + '变更')}${badge(label(x), q && !x.answer ? 'amber' : openItem(x) ? 'ongoing' : 'mint')}${pager}</div>
+    <h2 id="current-item" tabindex="-1">${e(itemName(x))}</h2>
+    ${diff}
+    ${risks
+      .filter((r) => !compare || r !== conflict)
+      .map(
+        (r) =>
+          `<div class="risk ${r.kind}">${icon('alert')}<span><strong>${e(r.title)}</strong>　${e(r.detail)}</span></div>`,
+      )
+      .join('')}
+    <div class="subhead"><h3>${icon('chat')}消息依据</h3>${btn('evidence', '全部原文 ' + icon('chevron'), '', 'plain')}</div>
     <div class="quotes">${source
       .map((c) => {
         const parts = c.来源.split(/\s*·\s*/),
           who = parts.at(-1)
-        const pattern = !q && x.value && c.内容.includes(x.value)
-        const text = pattern
+        const term = q ? conflict?.options.find((o) => o.source === c.编号)?.value : x.value
+        const text = term
           ? c.内容
-              .split(x.value)
+              .split(term)
               .map(e)
-              .join('<mark>' + e(x.value) + '</mark>')
+              .join('<mark>' + e(term) + '</mark>')
           : e(c.内容)
-        return `<div class="quote"><div class="line">${avatar(who, 'sand')}<b>${e(who)}</b>${parts.length > 1 ? '<small>' + e(parts[0]) + '</small>' : ''}<small>${e(c.时间)}</small><code>${e(c.编号)}</code></div><p>${text}</p></div>`
+        return `<div class="quote">${avatar(who, 'sand')}<div><div class="line"><b>${e(who)}</b>${parts.length > 1 ? '<small>' + e(parts.slice(0, -1).join(' · ')) + '</small>' : ''}<small>${e(c.时间)}</small><code>${e(c.编号)}</code></div><p>${text}</p></div></div>`
       })
       .join('')}</div>
-    ${active ? `<p class="tip">${icon('info')}${{ 当前安排: '留意进度与验收的区别，核实要求执行的动作是否已完成。', 验收条件: '请核实是否明确修订了验收标准。', 责任人: '确认后仅更新责任人，其他字段保持不变。', 截止日: '请核实新日期是否已获确认，避免把期望时间写成承诺。' }[x.field]}</p>` : ''}</div>
-  ${
-    active
-      ? `<footer>${btn('reject', '否决', 'no', 'red')}<div class="line">${btn('edit', '修改建议', 'edit')}${btn('yes', '确认写入', 'check', 'green')}</div></footer>`
-      : q
-        ? `<footer><p>${e(x.answer && x.answer === questionText(x) ? '已补充核对意见。' : x.answer || '跟进问题不会直接修改任务。')}</p>${btn('answer', x.answer ? '更新记录' : '记录处理', 'edit')}</footer>`
-        : `<div class="saved"><strong>本次保存 · ${e(x.final) || '空'}</strong><p>${e(x.note)}</p></div>`
-  }`
+    ${related.length ? `<details class="related" ${conflict || held ? 'open' : ''}><summary>同一任务的其他消息（${related.length}）</summary>${related.map(original).join('')}</details>` : ''}
+    </div>${action}`
 }
+
 function extra() {
-  const b = p?.batches[bi]
   if (view === 'tasks')
-    return `<div class="head"><div><h1>任务清单</h1><p>只显示已经确认的字段。</p></div>${btn('home', sample ? '导入数据' : '导入下一批', 'plus')}</div>${p ? taskTable() : ''}`
+    return `<div class="head"><div><h1>任务清单</h1><p>${e(projectName())} · 只显示已确认的字段。</p></div>${btn('home', sample ? '导入数据' : '导入下一批', 'plus')}</div>${p ? taskTable() : ''}`
   if (view === 'messages')
-    return `<div class="head"><div><h1>消息原文</h1><p>按导入顺序查看每批消息。</p></div></div>${(
+    return `<div class="head"><div><h1>消息原文</h1><p>${e(projectName())} · 按导入顺序查看每批消息。</p></div></div>${(
       p?.batches || []
     )
       .map(
@@ -290,7 +438,7 @@ function extra() {
       )
       .reverse()
       .join('')}`
-  return `<div class="head"><div><h1>批次记录</h1><p>查看各批建议、核对决定与跟进问题。</p></div></div>${p.batches
+  return `<div class="head"><div><h1>批次记录</h1><p>${e(projectName())} · 查看各批核对进度。</p></div></div>${p.batches
     .map(
       (s, i) =>
         `<section class="log"><header><h2>第 ${i + 1} 批　${e(s.chats[0].编号)} 至 ${e(s.chats.at(-1).编号)}</h2>${btn('batch-' + i, '查看核对', 'right', 'plain')}</header><div class="source">${e(s.model)} · ${s.chats.length} 条消息 · 已处理 ${entries(s).filter((y) => !openItem(y)).length} / ${entries(s).length}</div></section>`,
@@ -298,54 +446,55 @@ function extra() {
     .reverse()
     .join('')}`
 }
+
 function render() {
   const has = p?.batches.length || 0
-  const tab = (id, txt, k, enabled = true) =>
+  const tab = (id, txt, enabled = true) =>
     btn(
       id,
-      txt + (id === 'review' && has && pending(p) ? '<b>' + pending(p) + '</b>' : ''),
-      k,
+      txt,
+      '',
       'navtab ' + (view === id ? 'active' : ''),
-      'title="' + txt + '" ' + (!enabled || busy ? 'disabled' : ''),
+      (view === id ? 'aria-current="page" ' : '') + (!enabled || busy ? 'disabled' : ''),
     )
-  const name = isSample() ? '春日市集筹备' : taskName?.replace(/\.(csv|json)$/i, '') || '我的工作区'
-  root.innerHTML = `<nav>
+  root.innerHTML = `<div class="topbar"><div class="topinner">
    <div class="brand"><img src="./logo.svg" alt="">青禾协作</div>
-   <div class="links">
-     <small>项目工作区</small>
-     ${tab('review', '变更核对', 'layers', has)}
-     ${tab('tasks', '任务清单', 'table', p)}
-     ${tab('messages', '消息原文', 'chat', has)}
-     ${tab('history', '批次记录', 'history', has)}
-   </div>
-   <div class="art"></div>
-   <div class="utility">
-     ${btn('settings', '分析设置', 'settings', 'navtab', 'title="分析设置" ' + (busy ? 'disabled' : ''))}
-     ${btn('help', '使用说明', 'help', 'navtab', 'title="使用说明"')}
-     <div class="engine"><i></i>${simulate ? '模拟故障' : e(mode())}</div>
-   </div>
-  </nav>
-  <div class="body">
-    <div class="topbar"><div class="line project">${icon('folder')}<b>${e(name)}</b>${isSample() ? badge('示例项目', 'mint') : ''}</div>
-    <div class="line tools"><small>${icon('cloud')}${storageError ? '未能保存' : '本地草稿'}</small>
-      ${btn('home', '导入数据', 'up', '', busy ? 'disabled' : '')}
-      ${btn('export', '导出结果', 'download', 'green', !p || busy ? 'disabled' : '')}
-      ${tool('more', '更多操作', 'more')}</div>
-    </div>
-    <main>${storageError ? '<div class="banner warn">当前存储空间不足，请导出项目文件。</div>' : ''}
+   <nav aria-label="项目导航">
+     ${tab('review', '变更核对', has)}
+     ${tab('tasks', '任务清单', p)}
+     ${tab('messages', '消息原文', has)}
+     ${tab('history', '批次记录', has)}
+   </nav>
+   <div class="line tools">
+     ${view !== 'upload' ? btn('home', '导入<span>数据</span>', 'up', '', 'aria-label="导入数据" ' + (busy ? 'disabled' : '')) : ''}
+     ${btn('export', '导出<span>结果</span>', 'download', '', 'aria-label="导出结果" ' + (!p || busy ? 'disabled' : ''))}
+     ${tool('more', '更多操作', 'more', busy)}
+   </div></div></div>
+   <main><div id="draftWarning" class="banner warn" role="alert" ${outdated ? '' : 'hidden'}>其他页面已更新草稿。本页已暂停保存，若要保留当前内容，请先导出项目。 ${btn('refreshDraft', '载入最新草稿', 'history', 'plain')}</div>${storageError ? '<div class="banner warn">浏览器未能保存草稿，请导出项目文件。</div>' : ''}
     ${warning ? `<div class="banner warn" role="alert">${e(warning)}</div>` : notice ? `<div class="banner">${e(notice)}</div>` : ''}
     ${view === 'upload' ? upload() : view === 'review' ? review() : extra()}
-    </main>
-  </div>`
+   </main>`
   if (view === 'review' && $('.chosen')) {
     const box = $('.queue'),
       pick = $('.chosen'),
       r = pick.getBoundingClientRect(),
       q = box.getBoundingClientRect()
-    if (r.bottom > q.bottom || r.top < q.top) box.scrollTop += r.top - q.top
-    if (r.right > q.right || r.left < q.left) box.scrollLeft += r.left - q.left
+    if (r.bottom > q.bottom || r.top < q.top) box.scrollTop += r.top - q.top - (q.height - r.height) / 2
   }
 }
+
+window.addEventListener('storage', (ev) => {
+  if (!draft || (ev.key !== key && ev.key !== null)) return
+  try {
+    outdated = draft.changed()
+    const warn = $('#draftWarning')
+    if (warn) warn.hidden = !outdated
+    if (outdated) toast('其他页面已更新草稿，当前页面已暂停保存')
+  } catch {
+    storageError = true
+    toast('浏览器存储不可用，请及时导出')
+  }
+})
 function update() {
   save()
   render()
@@ -354,27 +503,41 @@ function reviewNow() {
   check(p?.batches.length, '请先分析一批聊天记录。')
   bi = p.batches.length - 1
   view = 'review'
+  query = ''
   choice = 'all'
-  selected = Math.max(0, entries(current(p)).findIndex(openItem))
+  selected = firstOpen(current(p))
+  expanded = false
   notice = warning = ''
   update()
 }
 async function loadInput(type, file) {
   if (!file || busy) return
+  if (outdated) return toast('此页草稿已过期，请先载入最新草稿')
   try {
     if (p && pending(p) && type === 'chats') throw new Error('请先完成上一批审核。')
-    check(file.size <= 8 * 1024 * 1024, '文件超过 8 MB，请缩小文件后重试。')
+    const json = type === 'tasks' && /\.json$/i.test(file.name)
+    check(
+      file.size <= (json ? maxProjectSize : 8 * 1024 * 1024),
+      json ? '项目文件超过 64 MB，请选用较小的项目备份。' : 'CSV 文件超过 8 MB，请缩小文件后重试。',
+    )
     const raw = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
     if (busy) return
     let action
     if (type === 'tasks') {
-      const json = /\.json$/i.test(file.name)
       const next = json ? restore(raw) : project(csvParse(raw, columns))
       const same = !json && p?.batches.length && JSON.stringify(next.tasks) === JSON.stringify(p.tasks)
       action = () => {
+        invalidateUndo()
         const prev = p
         sample = false
-        if (!same) p = next
+        if (!same) {
+          p = next
+          query = ''
+          expanded = false
+          bi = Math.max(0, p.batches.length - 1)
+          choice = 'all'
+          selected = p.batches.length ? firstOpen(current(p)) : 0
+        }
         if (prev || (json && next.batches.length)) {
           chats = []
           chatName = ''
@@ -418,6 +581,7 @@ async function run() {
   check(engine === 'browser' || cfg.ready || simulate, '请先配置本地模型或有效的 APIex 密钥。')
   const { fresh } = partition(p, chats)
   check(!pending(p) && fresh.length, '请先核对已有建议或上传新的消息。')
+  invalidateUndo()
   busy = true
   warning = notice = ''
   abort = new AbortController()
@@ -461,37 +625,94 @@ function form(title, body, submit, done) {
   modal.querySelector('form').onsubmit = (event) => {
     event.preventDefault()
     try {
+      check(!outdated, '其他页面已更新草稿，请返回并载入最新草稿。')
       done()
       modal.close()
       update()
+      if (view === 'review') focusItem()
     } catch (err) {
       $('#formError').innerText = err.message
     }
   }
 }
+
 function actOn(kind) {
   const b = current(p),
     x = b.items[selected]
-  const title = { yes: '确认写入', edit: '修改后确认', reject: '否决建议' }[kind]
-  const preset = kind === 'yes' ? '核对 ' + x.refs.join('、') + ' 原文，采纳该字段变更。' : ''
-  form(
-    title,
-    `<p>${e(x.id)} · ${e(x.field)}　${e(x.old)} → ${e(x.value)}</p>` +
-      (kind === 'edit' ? area('value', '修改后的内容', x.value) : '') +
-      area('note', '处理理由', preset),
-    title,
-    () => {
-      decide(
-        p,
-        selected,
-        kind === 'yes' ? '确认' : kind === 'edit' ? '修改后确认' : '否决',
-        $('#note').value,
-        $('#value')?.value,
+  check(b === p.batches[bi] && x && !x.decision, '请先选择本批待确认的建议。')
+  function apply(decision, note, newValue) {
+    decide(p, selected, decision, note, newValue)
+    lastDecision = x
+    nextOpen(b)
+    toast(decision === '否决' ? '已否决，保留原值' : '已更新' + x.field, true)
+  }
+  if (kind === 'yes') {
+    const conflict = reviewRisks(b, x).find((r) => ['conflict', 'hold'].includes(r.kind))
+    if (conflict)
+      return form(
+        conflict.kind === 'hold' ? '核实撤回消息后写入' : '核实冲突后写入',
+        `<p>${e(conflict.detail)}</p><p>拟写入 · ${e(x.value)}</p>` +
+          area('note', '确认采用这一说法的依据', x.manual ? x.reason : ''),
+        '确认写入',
+        () => apply('确认', $('#note').value),
       )
-      const idx = entries(b).findIndex(openItem)
-      if (idx !== -1) selected = idx
+    apply('确认', '核对 ' + x.refs.join('、') + ' 原文，采纳该字段变更。')
+    update()
+    focusItem()
+    return
+  }
+  const edit = kind === 'edit'
+  form(
+    edit ? '修改建议' : '否决建议',
+    `<p>${e(x.id)} · ${e(x.field)}　${e(x.old)} → ${e(x.value)}</p>` +
+      (edit ? area('value', '写入内容', x.value) : '') +
+      area('note', '处理理由'),
+    edit ? '确认写入' : '确认否决',
+    () => {
+      const value = $('#value')?.value.trim()
+      apply(!edit ? '否决' : value === x.value ? '确认' : '修改后确认', $('#note').value, value)
+    },
+  )
+}
+function undo() {
+  const item = lastDecision
+  undoDecision(p, item)
+  invalidateUndo()
+  bi = p.batches.length - 1
+  view = 'review'
+  if (!matchesReview(current(p), item, query)) query = ''
+  if (!choose(item)) choice = 'all'
+  selected = current(p).items.indexOf(item)
+  expanded = false
+  update()
+  focusItem()
+  toast('已撤销，建议已恢复为待确认')
+}
+
+function proposeFromConflict(b, x) {
+  const risk = reviewRisks(b, x).find((r) => r.kind === 'conflict')
+  check(b === current(p) && risk && !x.answer, '请先选择本批待核实的冲突。')
+  const task = p.tasks.find((t) => t.编号 === x.id)
+  form(
+    '核实后提议',
+    `<p>${e(task.工作项)} · 当前${e(risk.field)}为「${e(task[risk.field]) || '空'}」。提交后会记录跟进结果，建议仍需单独确认才会写入。</p>
+    <label>核实后的${e(risk.field)}<select id="candidate" required><option value="">请选择已核实的说法</option>
+    ${risk.options.map((o, i) => `<option value="${i}" ${normalized(risk.field, o.value) === normalized(risk.field, task[risk.field]) ? 'disabled' : ''}>${e(o.source)} · ${e(o.value)}</option>`).join('')}</select></label>` +
+      area('note', '核实依据') +
+      '<p>如需保留原值，可取消并选择「记录处理」。</p>',
+    '加入核对列表',
+    () => {
+      const reason = $('#note').value.trim(),
+        value = risk.options[$('#candidate').value]?.value
+      check(reason && value, '请选择已核实的说法，并填写核实依据。')
+      supplement(p, { id: x.id, field: risk.field, value, reason, refs: risk.refs })
+      x.answer = '已提出' + risk.field + '变更建议「' + value + '」。' + reason
+      selected = b.items.length - 1
       choice = 'all'
-      toast(kind === 'reject' ? '已否决，原值保留' : '已更新任务表')
+      query = ''
+      expanded = false
+      invalidateUndo()
+      toast('已记录跟进并加入建议，任务表尚未修改')
     },
   )
 }
@@ -526,6 +747,9 @@ function add() {
         selected = b.items.length - 1
       }
       choice = 'all'
+      query = ''
+      expanded = false
+      invalidateUndo()
     },
   )
 }
@@ -534,11 +758,16 @@ function download(kind) {
   const content = { csv: () => csvOut(p.tasks), md: () => summary(p), json: () => JSON.stringify(p, null, 2) }
   const names = { csv: '任务表.csv', md: '变更说明.md', json: '项目.json' }
   const a = document.createElement('a')
-  const url = URL.createObjectURL(
-    new Blob([content[kind]()], {
-      type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'application/octet-stream',
-    }),
-  )
+  const blob = new Blob([content[kind]()], {
+    type: kind === 'csv' ? 'text/csv;charset=utf-8' : 'application/octet-stream',
+  })
+  if (kind === 'json' && blob.size > maxProjectSize) {
+    show(
+      '项目文件过大',
+      '<p>本次备份超过 64 MB，无法直接重新导入。请同时导出任务表，后续可用 CSV 开始新项目。</p>',
+    )
+  }
+  const url = URL.createObjectURL(blob)
   a.href = url
   a.download = '青禾-第' + p.batches.length + '批-' + names[kind]
   a.click()
@@ -580,38 +809,115 @@ function template(kind) {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000)
 }
 function clearDraft() {
+  invalidateUndo()
+  expanded = false
   sample = false
   p = null
   chats = []
   chatName = taskName = notice = warning = ''
   simulate = false
   view = 'upload'
+  query = ''
   choice = 'all'
   bi = selected = 0
+  update()
+}
+
+function focusItem() {
+  const point = $('#current-item') || $('.details .empty h2')
+  if (!point) return
+  point.tabIndex = -1
+  point.focus({ preventScroll: true })
+  if (point.getBoundingClientRect().top < 0) $('.workspace').scrollIntoView({ block: 'start' })
+}
+function move(step) {
+  const indices = visibleIndices(entries(p.batches[bi]))
+  const pos = indices.indexOf(selected)
+  if (pos < 0 || indices[pos + step] === undefined) return
+  selected = indices[pos + step]
+  expanded = false
+  update()
+  focusItem()
+}
+function switchBatch(index) {
+  query = ''
+  bi = index
+  choice = 'all'
+  selected = firstOpen(p.batches[bi])
+  expanded = false
+  view = 'review'
+  warning = notice = ''
   update()
 }
 function command(act) {
   const b = p?.batches[bi]
   if (busy && !['abort', 'close'].includes(act)) return
+  if (
+    outdated &&
+    [
+      'yes',
+      'edit',
+      'reject',
+      'add',
+      'answer',
+      'propose',
+      'undo',
+      'run',
+      'home',
+      'reset',
+      'example',
+      'openSample',
+      'pick-tasks',
+      'pick-chats',
+    ].includes(act)
+  ) {
+    $('#draftWarning')?.scrollIntoView({ block: 'nearest' })
+    return toast('请先导出需要保留的内容，再载入最新草稿')
+  }
   if (act.startsWith('pick-')) return $('#' + act.slice(5)).click()
   if (act.startsWith('select-')) {
     selected = Number(act.slice(7))
-    return render()
+    expanded = false
+    update()
+    return focusItem()
   }
   if (act.startsWith('filter-')) {
-    choice = ['all', 'todo', 'issues', 'done'][Number(act.slice(7))]
-    const i = entries(b).findIndex(choose)
-    selected = i === -1 ? entries(b).length : i
-    return render()
+    const requested = filters[Number(act.slice(7))]
+    choice = requested === 'risk' && choice === 'risk' ? 'all' : requested
+    const list = entries(b),
+      indices = visibleIndices(list)
+    if (!indices.includes(selected))
+      selected = indices.find((i) => openItem(list[i])) ?? indices[0] ?? list.length
+    expanded = false
+    update()
+    $('aside .active').focus({ preventScroll: true })
+    if ($('.tabs').getBoundingClientRect().top < 0) $('.workspace').scrollIntoView({ block: 'start' })
+    return
   }
-  if (act.startsWith('batch-')) {
-    bi = Number(act.slice(6))
-    choice = 'all'
-    selected = 0
-    view = 'review'
-    return update()
-  }
+  if (act.startsWith('batch-')) return switchBatch(Number(act.slice(6)))
   switch (act) {
+    case 'refreshDraft':
+      return ask(
+        '重新载入草稿？',
+        '本页未导出的修改会丢失。请先导出需要保留的内容。',
+        () => location.reload(),
+        '载入最新草稿',
+      )
+    case 'list':
+      expanded = !expanded
+      render()
+      $('[data-act="list"]').focus({ preventScroll: true })
+      return
+    case 'clearSearch':
+      query = ''
+      return command('filter-0')
+    case 'prev':
+      return move(-1)
+    case 'nextItem':
+      return move(1)
+    case 'undo':
+      return undo()
+
     case 'more':
       return show(
         '更多操作',
@@ -622,6 +928,13 @@ function command(act) {
           btn('example', '重新体验示例', 'layers', 'file') +
           btn('reset', '重置工作区', 'reset', 'file red'),
       )
+    case 'openSample':
+      if (!p && !chats.length) {
+        sample = true
+        p = example()
+        return reviewNow()
+      }
+      return
     case 'example':
       return ask(
         '打开示例项目？',
@@ -651,10 +964,14 @@ function command(act) {
     case 'help':
       return show(
         '使用说明',
-        `<h3>1　准备两份 UTF-8 文件</h3><p>清单 CSV · ${columns.join('、')}<br>聊天 CSV · ${messages.join('、')}<br>单份最多 500 行，长内容可分批处理。</p><h3>2　审核每一个字段</h3><p>分析后核对原文，可以改写、否决，也可以人工补充遗漏。确认后立即更新本机任务表。跟进问题单独记录。</p><h3>3　导出并继续</h3><p>CSV 只有六个业务字段。换设备或重置后请先导入项目 JSON 以恢复处理记录，再上传下一批。重复编号且正文相同会跳过，内容冲突将拦截。</p>`,
+        `<h3>1　准备两份 UTF-8 文件</h3><p>清单 CSV · ${columns.join('、')}<br>聊天 CSV · ${messages.join('、')}<br>单份最多 500 行，长内容可分批处理。</p><h3>2　审核每一个字段</h3><p>分析后核对原文，可以改写、否决，也可以人工补充遗漏。按 / 搜索任务、人员或原文，左右方向键切换建议。「风险」筛选本批未处理的交接、改期、撤回和说法冲突。提醒根据明确指令和建议生成，仍需核对原文。确认后立即更新本机任务表，点「撤销」可以还原上一步。需要自行填写理由时可选「修改建议」。跟进问题单独记录。</p><h3>3　导出并继续</h3><p>CSV 只有六个业务字段。换设备或重置后请先导入项目 JSON 以恢复处理记录，再上传下一批。重复编号且正文相同会跳过，内容冲突将拦截。</p>`,
       )
     case 'review':
-      return reviewNow()
+      if (view === 'review' && b !== current(p)) return reviewNow()
+      if (!b) return reviewNow()
+      view = 'review'
+      warning = notice = ''
+      return update()
     case 'home':
     case 'next':
       if (sample && view !== 'upload') {
@@ -675,7 +992,6 @@ function command(act) {
       if (view !== 'upload' && p?.batches.length) {
         chats = []
         chatName = ''
-        taskName = '已确认的任务表'
       }
       view = 'upload'
       warning = notice = ''
@@ -686,6 +1002,8 @@ function command(act) {
       return abort?.abort()
     case 'reset':
       return ask('重置工作区？', '本地草稿和核对记录将移除，已导出的文件不受影响。', clearDraft, '重置')
+    case 'propose':
+      return proposeFromConflict(b, entries(b)[selected])
     case 'add':
       return add()
     case 'evidence':
@@ -709,15 +1027,19 @@ function command(act) {
         () => {
           const note = $('#answer').value.trim()
           check(note, '请填写跟进说明。')
+          const wasOpen = openItem(x)
           x.answer = note
-          choice = 'all'
+          invalidateUndo()
+          if (wasOpen) nextOpen(b)
+          toast('已保存跟进记录')
         },
       )
     }
-    case 'export':
+    case 'export': {
+      const questions = p.batches.reduce((sum, b) => sum + b.issues.filter(openItem).length, 0)
       return show(
         '导出结果',
-        `<p>${p.tasks.length} 项任务 · ${p.batches.length} 个批次。${pending(p) ? '还有 ' + pending(p) + ' 条建议未确认，任务表保留对应原值。' : '所有字段建议均已处理。'}</p>` +
+        `<p>${p.tasks.length} 项任务 · ${p.batches.length} 个批次</p><p>${pending(p)} 项待确认，${questions} 项待核实。待确认字段保留原值，跟进问题不写入任务表。</p>` +
           [
             ['json', '可续用项目 · JSON', '完整任务表、原文、审核记录与去重信息'],
             ['csv', '任务表 · CSV', '六个业务字段，可用表格软件查看'],
@@ -728,6 +1050,7 @@ function command(act) {
             )
             .join(''),
       )
+    }
     case 'csv':
     case 'json':
     case 'md':
@@ -736,6 +1059,7 @@ function command(act) {
 }
 document.addEventListener('click', async (evt) => {
   const target = evt.target.closest('button[data-act]')
+  if (target?.disabled || (evt.detail > 1 && target?.dataset.act === 'yes')) return
   if (target)
     try {
       await command(target.dataset.act)
@@ -745,11 +1069,46 @@ document.addEventListener('click', async (evt) => {
 })
 root.addEventListener('change', (ev) => {
   if (ev.target.type === 'file') loadInput(ev.target.id, ev.target.files[0])
-  if (ev.target.id === 'batch') {
-    bi = Number(ev.target.value)
-    choice = 'all'
-    selected = 0
-    render()
+  if (ev.target.id === 'batch') switchBatch(Number(ev.target.value))
+})
+function onSearch(ev) {
+  if (ev.target.id !== 'search' || ev.isComposing || ev.target.value === query) return
+  const input = ev.target
+  query = input.value
+  const list = entries(p.batches[bi])
+  const indices = visibleIndices(list)
+  selected = indices.find((i) => openItem(list[i])) ?? indices[0] ?? list.length
+  expanded = false
+  // Keep the native input mounted for Chinese IME composition and mobile keyboards.
+  const next = document.createElement('template')
+  next.innerHTML = review()
+  for (const selector of ['.search button', '.tabs', '.mobileline', '.queue', '.details'])
+    $(selector).replaceWith(next.content.querySelector(selector))
+  $('aside').classList.remove('expanded')
+}
+root.addEventListener('input', onSearch)
+root.addEventListener('compositionend', onSearch)
+document.addEventListener('keydown', (ev) => {
+  if (
+    view !== 'review' ||
+    modal.open ||
+    ev.defaultPrevented ||
+    ev.ctrlKey ||
+    ev.metaKey ||
+    ev.altKey ||
+    ev.shiftKey ||
+    ev.target.closest('select,input,textarea') ||
+    window.getSelection()?.toString()
+  )
+    return
+  if (ev.key === '/') {
+    ev.preventDefault()
+    $('#search').select()
+    return
+  }
+  if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+    ev.preventDefault()
+    move(ev.key === 'ArrowLeft' ? -1 : 1)
   }
 })
 for (const name of ['dragover', 'drop', 'dragleave'])

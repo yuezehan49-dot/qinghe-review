@@ -1,3 +1,4 @@
+import { invalidDate } from './values.mjs'
 export const columns = ['编号', '工作项', '责任人', '当前安排', '截止日', '验收条件']
 export const messages = ['编号', '时间', '来源', '内容']
 export const fields = ['责任人', '截止日', '当前安排', '验收条件']
@@ -158,7 +159,15 @@ export function begin(p, chats, analysis) {
     ...review,
   })
 }
-export function supplement(p, { id, field, value, reason, refs }) {
+function checkDate(field, value) {
+  if (field === '截止日' && typeof value === 'string')
+    check(!invalidDate(value), '截止日无效，请核实年月日。')
+}
+export function supplement(p, item) {
+  checkDate(item.field, item.value)
+  appendSupplement(p, item)
+}
+function appendSupplement(p, { id, field, value, reason, refs }) {
   const b = current(p)
   const a = proposals(p.tasks, b.chats, { changes: [{ id, field, value, reason, refs }], issues: [] })
   check(a.items.length === 1, '请填写不同的新值、理由并选择原文。')
@@ -169,6 +178,12 @@ export function supplement(p, { id, field, value, reason, refs }) {
   b.items.push({ ...a.items[0], manual: true })
 }
 export function decide(p, index, decision, note, newValue) {
+  const item = current(p).items[index]
+  if (item && decision !== '否决') checkDate(item.field, decision === '确认' ? item.value : newValue)
+  recordDecision(p, index, decision, note, newValue)
+}
+// Replay original decisions even when an older release accepted a date now flagged as invalid.
+function recordDecision(p, index, decision, note, newValue) {
   const i = current(p).items[index],
     t = p.tasks.find((x) => x.编号 === i?.id)
   check(t && !i.decision && t[i.field] === i.old, '建议已处理或原值已变化。')
@@ -179,11 +194,42 @@ export function decide(p, index, decision, note, newValue) {
   t[i.field] = final
   Object.assign(i, { decision, note, final, at: new Date().toISOString() })
 }
+export function undoDecision(p, item) {
+  const items = current(p)?.items || [],
+    index = items.indexOf(item)
+  check(index >= 0 && item.decision, '只能撤销当前批次已处理的建议。')
+  const task = p.tasks.find((t) => t.编号 === item.id)
+  check(task && task[item.field] === item.final, '任务字段已变化，无法撤销。')
+  check(
+    !items.slice(index + 1).some((x) => x.id === item.id && x.field === item.field),
+    '该字段已有后续建议，无法撤销。',
+  )
+  task[item.field] = item.old
+  delete item.decision
+  delete item.note
+  delete item.final
+  delete item.at
+}
+
+function sameEntry(saved, original, keys) {
+  return (
+    original &&
+    keys.every((k) => saved[k] === original[k]) &&
+    Array.isArray(saved.refs) &&
+    saved.refs.length === original.refs.length &&
+    saved.refs.every((ref, i) => ref === original.refs[i])
+  )
+}
+
 export function restore(src) {
   const p = JSON.parse(src)
   check(p?.schema === 'qinghe/1' && Array.isArray(p.batches), '请选择青禾导出的项目 JSON。')
   const out = project(p.batches[0]?.before || p.tasks)
   for (const b of p.batches) {
+    check(
+      typeof b?.raw === 'string' && good(b.time) && Array.isArray(b.items) && Array.isArray(b.issues),
+      '项目批次记录不完整。',
+    )
     check(JSON.stringify(out.tasks) === JSON.stringify(b.before), '批次衔接异常，请重新导出。')
     begin(out, b.chats, {
       ...b,
@@ -195,34 +241,52 @@ export function restore(src) {
       ),
     })
     const fresh = current(out)
-    fresh.time = String(b.time)
+    fresh.time = b.time
+    const originalCount = fresh.items.length
     for (const [j, x] of b.items.entries()) {
-      if (x.manual) supplement(out, x)
+      check(x && x.manual === (j < originalCount ? undefined : true), '建议来源与原始记录不一致。')
+      if (x.manual === true) appendSupplement(out, x)
       const y = fresh.items[j]
-      check(
-        y && ['id', 'field', 'value', 'old', 'manual'].every((k) => x[k] === y[k]),
-        '核对记录与原始建议不一致。',
-      )
-      if (x.decision) {
-        decide(out, j, x.decision, x.note, x.final)
-        y.at = String(x.at)
+      check(sameEntry(x, y, ['id', 'field', 'value', 'old', 'reason']), '核对记录与原始建议不一致。')
+      if (x.decision !== undefined) {
+        check(typeof x.final === 'string' && good(x.at), '已处理的建议缺少最终值或处理时间。')
+        recordDecision(out, j, x.decision, x.note, x.final)
+        check(y.final === x.final, '最终值与核对决定不一致。')
+        y.at = x.at
+      } else {
+        check(
+          x.note === undefined && x.final === undefined && x.at === undefined,
+          '待确认的建议中存在未关联的处理记录。',
+        )
       }
     }
     check(b.items.length === fresh.items.length, '建议记录缺失。')
-    for (const q of b.issues.filter((q) => q.manual)) {
-      check(
-        (!q.id || out.tasks.some((t) => t.编号 === q.id)) &&
-          good(q.question) &&
-          Array.isArray(q.refs) &&
-          q.refs.length &&
-          q.refs.every((id) => fresh.chats.some((m) => m.编号 === id)),
-        '人工问题缺少原文。',
-      )
-      fresh.issues.push({ id: q.id, question: q.question, refs: q.refs, manual: true })
+    // Bind a follow-up to its original task, question and evidence before restoring its answer.
+    check(b.issues.length >= fresh.issues.length, '待核实问题记录缺失。')
+    for (const [j, q] of b.issues.entries()) {
+      if (j < fresh.issues.length) {
+        check(
+          q && q.manual === undefined && sameEntry(q, fresh.issues[j], ['id', 'question']),
+          '待核实问题与原始记录不一致。',
+        )
+      } else {
+        check(
+          q?.manual === true &&
+            (q.id === '' || out.tasks.some((t) => t.编号 === q.id)) &&
+            good(q.question) &&
+            Array.isArray(q.refs) &&
+            q.refs.length &&
+            new Set(q.refs).size === q.refs.length &&
+            q.refs.every((id) => fresh.chats.some((m) => m.编号 === id)),
+          '人工问题的来源、任务或原文无效。',
+        )
+        fresh.issues.push({ id: q.id, question: q.question, refs: q.refs, manual: true })
+      }
+      if (q.answer !== undefined) {
+        check(good(q.answer), '跟进记录无效。')
+        fresh.issues[j].answer = q.answer
+      }
     }
-    fresh.issues.forEach((q, j) => {
-      if (good(b.issues[j]?.answer)) q.answer = b.issues[j].answer
-    })
   }
   check(JSON.stringify(p.tasks) === JSON.stringify(out.tasks), '任务表与已确认的变更不一致。')
   return out
